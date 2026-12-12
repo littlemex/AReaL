@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import inspect
 import logging
+import os
 from http import HTTPStatus
 
 import uvloop
@@ -9,14 +11,33 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from vllm.entrypoints.openai.api_server import build_app as _original_build_app
 from vllm.entrypoints.openai.api_server import run_server
-from vllm.entrypoints.openai.cli_args import make_arg_parser, validate_parsed_serve_args
 from vllm.entrypoints.openai.completion.api_router import (
     create_completion as original_create_completion,
 )
 from vllm.entrypoints.openai.completion.protocol import CompletionRequest
-from vllm.entrypoints.openai.engine.protocol import ErrorResponse, OpenAIBaseModel
-from vllm.entrypoints.openai.utils import validate_json_request
-from vllm.entrypoints.utils import cli_env_setup, load_aware_call, with_cancellation
+
+try:
+    from vllm.entrypoints.openai.cli_args import (
+        make_arg_parser,
+        validate_parsed_serve_args,
+    )
+    from vllm.entrypoints.openai.engine.protocol import ErrorResponse, OpenAIBaseModel
+    from vllm.entrypoints.openai.utils import validate_json_request
+    from vllm.entrypoints.utils import cli_env_setup, load_aware_call, with_cancellation
+except ImportError:
+    # vLLM >= 0.32 moved the server helpers under entrypoints.launchers and
+    # entrypoints.serve.
+    from vllm.entrypoints.launchers.cli_args import (
+        make_arg_parser,
+        validate_parsed_serve_args,
+    )
+    from vllm.entrypoints.serve.engine.protocol import ErrorResponse, OpenAIBaseModel
+    from vllm.entrypoints.serve.utils.api_utils import (
+        cli_env_setup,
+        load_aware_call,
+        validate_json_request,
+        with_cancellation,
+    )
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
 from vllm.utils.argparse_utils import FlexibleArgumentParser
@@ -24,6 +45,25 @@ from vllm.utils.argparse_utils import FlexibleArgumentParser
 # AReaL's own router for custom endpoints (replaces vLLM's removed global router)
 router = APIRouter()
 
+
+def _clear_cache_enabled() -> bool:
+    # Platforms whose workers do not implement the cache resets (for example
+    # vLLM Neuron) set AREAL_VLLM_PAUSE_CLEAR_CACHE=0.
+    return os.environ.get("AREAL_VLLM_PAUSE_CLEAR_CACHE", "1") != "0"
+
+
+async def _pause_and_reset(llm) -> None:
+    """Abort in-flight requests and pause scheduling, across vLLM versions."""
+    clear_cache = _clear_cache_enabled()
+    if "mode" in inspect.signature(llm.pause_generation).parameters:
+        # vLLM >= 0.32 replaced wait_for_inflight_requests with mode.
+        await llm.pause_generation(mode="abort", clear_cache=clear_cache)
+    else:
+        await llm.pause_generation(
+            wait_for_inflight_requests=False, clear_cache=clear_cache
+        )
+    if clear_cache:
+        await llm.reset_mm_cache()
 
 logger = init_logger("areal_vllm_server")
 logger.setLevel(logging.INFO)
@@ -165,8 +205,7 @@ def _register_runtime_lora_name(
 async def areal_update_weight(request: UpdateWeightsRequest, raw_request: Request):
     logger.info(f"API server starts areal_update_weight, {request.model_path}")
     llm = raw_request.app.state.engine_client
-    await llm.pause_generation(wait_for_inflight_requests=False, clear_cache=True)
-    await llm.reset_mm_cache()
+    await _pause_and_reset(llm)
     try:
         ret_list = await llm.collective_rpc(
             "areal_update_weights",
@@ -185,8 +224,7 @@ async def areal_update_weight_lora(
         f"API server starts areal_update_weight_lora, lora_model_path-{request.lora_model_path}, lora_name-{request.lora_name}, lora_int_id-{request.lora_int_id}, base_model_name-{request.base_model_name}"
     )
     llm = raw_request.app.state.engine_client
-    await llm.pause_generation(wait_for_inflight_requests=False, clear_cache=True)
-    await llm.reset_mm_cache()
+    await _pause_and_reset(llm)
 
     try:
         ret_list = await llm.collective_rpc(
@@ -208,8 +246,7 @@ async def areal_update_weight_lora(
 async def areal_update_weight_xccl(raw_request: Request):
     logger.info("API server starts areal_update_weight_xccl")
     llm = raw_request.app.state.engine_client
-    await llm.pause_generation(wait_for_inflight_requests=False, clear_cache=True)
-    await llm.reset_mm_cache()
+    await _pause_and_reset(llm)
     try:
         ret_list = await llm.collective_rpc("areal_update_weight_xccl")
     finally:
@@ -223,8 +260,7 @@ async def areal_update_weight_lora_xccl(
 ):
     logger.info("API server starts areal_update_weight_lora_xccl")
     llm = raw_request.app.state.engine_client
-    await llm.pause_generation(wait_for_inflight_requests=False, clear_cache=True)
-    await llm.reset_mm_cache()
+    await _pause_and_reset(llm)
 
     try:
         ret_list = await llm.collective_rpc("areal_update_weight_lora_xccl")
@@ -312,11 +348,7 @@ async def areal_pause_generation(raw_request: Request):
     llm = raw_request.app.state.engine_client
     # Abort all running and waiting requests
     _generation_run_event.clear()
-    await llm.pause_generation(
-        wait_for_inflight_requests=False,
-        clear_cache=True,
-    )
-    await llm.reset_mm_cache()
+    await _pause_and_reset(llm)
 
     return to_json_response(True, "Generation paused and all requests aborted")
 
@@ -393,6 +425,14 @@ if __name__ == "__main__":
 
     # Patch build_app so run_server uses our version
     _api_server_module.build_app = _areal_build_app
+    try:
+        # vLLM >= 0.32 builds the app in launchers.api_server.entry, which
+        # imports build_app by name.
+        import vllm.entrypoints.launchers.api_server.entry as _entry_module
+
+        _entry_module.build_app = _areal_build_app
+    except ImportError:
+        pass
 
     cli_env_setup()
     parser = FlexibleArgumentParser(

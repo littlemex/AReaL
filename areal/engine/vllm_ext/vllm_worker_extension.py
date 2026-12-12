@@ -38,7 +38,10 @@ class VLLMWorkerExtension:
 
     def sync(self):
         current_platform.synchronize()
-        torch.distributed.barrier()
+        # A single worker has nothing to wait for. This also avoids the barrier
+        # on platforms where it fails for any group (vLLM Neuron).
+        if torch.distributed.get_world_size() > 1:
+            torch.distributed.barrier()
 
     def _areal_needs_layerwise_reload(self) -> bool:
         # Only ROCm aiter MoE repacks unquantized expert weights after loading, so a
@@ -63,6 +66,33 @@ class VLLMWorkerExtension:
             self._areal_layerwise_reload = cached
         return cached
 
+    def _areal_reload_neuron_weights(self, model_path):
+        """Reload an HF checkpoint into vLLM Neuron's live model in place.
+
+        vLLM Neuron's models load a checkpoint once, into a model built on the
+        meta device. A second load_weights on the live model does not work, so
+        this builds a fresh model of the same class, loads the checkpoint into
+        it on the host, and copies each tensor into the live model's storage,
+        which keeps the compiled graphs valid.
+        """
+        runner = self.model_runner
+        live = getattr(runner.model, "_orig_mod", runner.model)
+        with torch.device("meta"):
+            fresh = type(live).from_configs(
+                runner.vllm_config.model_config.hf_config, runner.neuron_config
+            )
+        fresh.load_weights(
+            model_path, torch.device("cpu"), runner.vllm_config.load_config.download_dir
+        )
+        live_state = live.state_dict()
+        copied = 0
+        with torch.no_grad():
+            for name, tensor in fresh.state_dict().items():
+                if name in live_state and tensor.device.type != "meta":
+                    live_state[name].copy_(tensor.to(live_state[name].dtype))
+                    copied += 1
+        logger.info(f"Copied {copied} of {len(live_state)} tensors into the model")
+
     def areal_update_weights(self, model_path):
         logger.info(f"start update weights, {model_path}", flush=True)
         try:
@@ -74,6 +104,11 @@ class VLLMWorkerExtension:
                     set_current_vllm_config(self.model_runner.vllm_config),
                 ):
                     self.model_runner.reload_weights(weights_path=model_path)
+            elif not hasattr(self.model_runner, "model_config"):
+                # vLLM Neuron's model runner keeps no model_config and its models
+                # load an HF checkpoint themselves (TP sharding included).
+                with set_current_vllm_config(self.model_runner.vllm_config):
+                    self._areal_reload_neuron_weights(model_path)
             else:
                 self.model_runner.model_config.model = model_path
                 model_loader = get_model_loader(
