@@ -8,7 +8,7 @@ from typing import TypeVar
 import torch
 from torch import distributed as dist
 
-from areal.infra.platforms import is_npu_available
+from areal.infra.platforms import is_neuron_available, is_npu_available
 
 T = TypeVar("T", torch.Tensor, tuple[torch.Tensor, torch.Tensor])
 
@@ -31,7 +31,8 @@ def _gather_logprobs_entropy(
 
 
 def _should_use_torch_compile() -> bool:
-    return not is_npu_available
+    # Inductor generates no code for the NPU and Neuron devices.
+    return not (is_npu_available or is_neuron_available())
 
 
 if _should_use_torch_compile():
