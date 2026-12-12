@@ -12,6 +12,7 @@ import areal.utils.logging as logging
 
 from .cpu import CpuPlatform
 from .cuda import CudaPlatform
+from .neuron import NeuronPlatform, is_neuron_available
 from .npu import NPUPlatform
 from .platform import Platform
 from .rocm import ROCmPlatform
@@ -31,9 +32,10 @@ def _init_platform() -> Platform:
     Priority:
     1. CUDA (NVIDIA)
     2. ROCm (AMD)
-    3. NPU (if torch_npu is installed)
-    4. XPU (Intel)
-    5. CPU (fallback)
+    3. Neuron (if torch_neuronx is installed)
+    4. NPU (if torch_npu is installed)
+    5. XPU (Intel)
+    6. CPU (fallback)
     Returns:
         An instance of a subclass of Platform corresponding to the detected hardware.
     """
@@ -49,6 +51,9 @@ def _init_platform() -> Platform:
             return ROCmPlatform()
         logger.warning("Unrecognized CUDA device. Falling back to UnknownPlatform.")
         return UnknownPlatform()
+    elif is_neuron_available():
+        logger.info("Initializing Neuron platform (AWS Trainium).")
+        return NeuronPlatform()
     elif is_npu_available:
         logger.info("Initializing NPU platform (NPU).")
         return NPUPlatform()
